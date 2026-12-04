@@ -924,8 +924,26 @@ bool PiH3Diffusion::runPiH3(const PiH3Request& req, PiH3ProgressCallback progres
     }
     std::vector<float> textEmbeds;
     int textLen = 0;
-    if (!runTextEncode(req.prompt, textEmbeds, textLen))
-        return false;
+    std::string binPath = req.precomputedTextBinPath;
+    if (binPath.empty() && req.prompt.size() > 4 &&
+        req.prompt.compare(req.prompt.size() - 4, 4, ".bin") == 0 && fileExists(req.prompt)) {
+        binPath = req.prompt;
+    }
+    if (!binPath.empty() && fileExists(binPath)) {
+        std::ifstream tfs(binPath, std::ios::binary);
+        int32_t hdr[2] = {0, 0};
+        tfs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+        if (hdr[0] > 0 && hdr[1] == kTextDim) {
+            textLen = hdr[0];
+            textEmbeds.resize(static_cast<size_t>(textLen) * kTextDim);
+            tfs.read(reinterpret_cast<char*>(textEmbeds.data()), textEmbeds.size() * sizeof(float));
+            MNN_PRINT("PiH3Diffusion: loaded precomputed text bin %s (%d tokens)\n", binPath.c_str(), textLen);
+        }
+    }
+    if (textEmbeds.empty()) {
+        if (!runTextEncode(req.prompt, textEmbeds, textLen))
+            return false;
+    }
     if (mCancelled.load())
         return false;
 

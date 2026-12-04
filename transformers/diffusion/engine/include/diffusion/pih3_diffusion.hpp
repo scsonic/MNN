@@ -27,6 +27,7 @@ enum class PiH3Mode {
 struct PiH3Request {
     PiH3Mode mode = PiH3Mode::T2VA;
     std::string prompt;
+    std::string precomputedTextBinPath; // Optional: load [int32 L, int32 5120, float32 data] directly to skip Qwen3-VL-4B
     std::string firstFramePath;
     std::string lastFramePath;
     std::string outputDir;
