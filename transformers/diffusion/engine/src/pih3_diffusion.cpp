@@ -216,13 +216,11 @@ std::vector<int> PiH3Diffusion::tokenize(const std::string& text) const {
         }
     };
 
-    ids.push_back(151644); // <|im_start|>
-    encodeText("user\n" + text);
-    ids.push_back(151645); // <|im_end|>
-    encodeText("\n");
-    ids.push_back(151644); // <|im_start|>
-    encodeText("assistant\n");
-
+    // Official MiniMax-H3 & ClipProj tokenization: raw text, NO chat template, NO special tokens
+    encodeText(text);
+    if (ids.empty()) {
+        ids.push_back(151643); // PAD_TOKEN
+    }
     if (ids.size() > 256)
         ids.resize(256);
     return ids;
@@ -276,6 +274,43 @@ bool PiH3Diffusion::runTextEncode(const std::string& prompt, std::vector<float>&
     AUTOTIME;
     std::vector<int> ids = tokenize(prompt);
     seqLenOut = static_cast<int>(ids.size());
+
+    Module::Config cfg;
+    cfg.shapeMutable = true;
+    cfg.dynamic = false;
+
+    // Preferred path: unified truncated 24-layer unnormalized Qwen3-VL-4B + ClipProj v3.1 (with token-0 sink_out)
+    std::string unifiedPath = mModelPath + "/qwen3_vl_4b_clipproj_v31_" + mQuantTag + ".mnn";
+    if (!fileExists(unifiedPath))
+        unifiedPath = mModelPath + "/qwen3_vl_4b_clipproj_v31_int4.mnn";
+    if (!fileExists(unifiedPath))
+        unifiedPath = mModelPath + "/qwen3_vl_4b_clipproj_v31_int8.mnn";
+    if (fileExists(unifiedPath)) {
+        MNN_PRINT("PiH3Diffusion: running unified tapped Qwen3-VL-4B + ClipProj v3.1 (%s, seq=%d)\n",
+                  unifiedPath.c_str(), seqLenOut);
+        std::unique_ptr<Module> encMod(
+            Module::load({"input_ids"}, {"text_embeds"}, unifiedPath.c_str(), runtime_manager_, &cfg));
+        if (!encMod) {
+            MNN_ERROR("PiH3Diffusion: failed to load unified text encoder %s\n", unifiedPath.c_str());
+            return false;
+        }
+        auto vIds = _Const(ids.data(), {1, seqLenOut}, NCHW, halide_type_of<int>());
+        auto outs = encMod->onForward({vIds});
+        if (outs.empty() || !outs[0].get()) {
+            MNN_ERROR("PiH3Diffusion: unified text encoder forward failed\n");
+            return false;
+        }
+        const float* ptr = outs[0]->readMap<float>();
+        if (!ptr)
+            return false;
+        textEmbedsOut.resize(static_cast<size_t>(seqLenOut) * kTextDim);
+        std::memcpy(textEmbedsOut.data(), ptr, textEmbedsOut.size() * sizeof(float));
+        outs.clear();
+        encMod.reset();
+        releaseLayerMemory();
+        return true;
+    }
+
     const int qwenDim = 2560;
 
     // 1. Dequantize token embeddings directly from Qwen3-VL-4B llm.mnn.weight (tie_embeddings: INT8, group=64)
@@ -311,10 +346,6 @@ bool PiH3Diffusion::runTextEncode(const std::string& prompt, std::vector<float>&
             }
         }
     }
-
-    Module::Config cfg;
-    cfg.shapeMutable = true;
-    cfg.dynamic = false;
 
     std::string qwenPath = mTextEncoderDir + "/llm.mnn";
     if (!fileExists(qwenPath))
@@ -631,6 +662,33 @@ bool PiH3Diffusion::runDitLayerStreaming(const PiH3Request& req, const std::vect
             outs.clear();
             inMod.reset();
             releaseLayerMemory();
+        }
+
+        // 1b. Run 2-layer MiniMaxH3TokenRefiner on text stream (if present)
+        {
+            std::string refinerPath = mModelPath + "/token_refiner_" + mQuantTag + ".mnn";
+            if (!fileExists(refinerPath))
+                refinerPath = mModelPath + "/token_refiner_int4.mnn";
+            if (!fileExists(refinerPath))
+                refinerPath = mModelPath + "/token_refiner.mnn";
+            if (fileExists(refinerPath) && textLen > 0) {
+                std::unique_ptr<Module> refMod(Module::load({"text_embeds"}, {"refined_text"},
+                                                            refinerPath.c_str(), runtime_manager_, &cfg));
+                if (refMod) {
+                    auto vTxt = _Const(hidden.data(), {1, textLen, kHiddenSize}, NCHW, halide_type_of<float>());
+                    auto outs = refMod->onForward({vTxt});
+                    if (!outs.empty() && outs[0].get()) {
+                        const float* ptr = outs[0]->readMap<float>();
+                        if (ptr) {
+                            std::memcpy(hidden.data(), ptr,
+                                        static_cast<size_t>(textLen) * kHiddenSize * sizeof(float));
+                        }
+                    }
+                    outs.clear();
+                    refMod.reset();
+                    releaseLayerMemory();
+                }
+            }
         }
 
         // 2. Strict Layer-by-Layer Streaming across 50 Split DiT blocks (QKV -> OpenCL Tiled Attn -> Chunked FFN)
