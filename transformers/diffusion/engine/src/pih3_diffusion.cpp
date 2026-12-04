@@ -114,8 +114,8 @@ bool writeStereoWav32k(const std::vector<float>& pcmStereo, int sampleRate, cons
 }
 
 // Apply official 96-dim MiniMaxH3RotaryPosEmbed in-place to [1, H=56, N, D=128]
-void applyMiniMaxH3RopeInPlace(float* qk, int numHeads, int seqLen, int headDim,
-                               const std::vector<float>& cos96, const std::vector<float>& sin96) {
+void applyMiniMaxH3RopeInPlace(float* qk, int numHeads, int seqLen, int headDim, const std::vector<float>& cos96,
+                               const std::vector<float>& sin96) {
     const int half = kRopeRotDim / 2; // 48
     for (int h = 0; h < numHeads; ++h) {
         for (int n = 0; n < seqLen; ++n) {
@@ -125,7 +125,7 @@ void applyMiniMaxH3RopeInPlace(float* qk, int numHeads, int seqLen, int headDim,
             for (int k = 0; k < half; ++k) {
                 float x1 = row[k];
                 float x2 = row[k + half];
-                row[k]        = x1 * c[k]        - x2 * s[k];
+                row[k] = x1 * c[k] - x2 * s[k];
                 row[k + half] = x2 * c[k + half] + x1 * s[k + half];
             }
             // Dims [96..127] remain unrotated per official MiniMaxH3RotaryPosEmbed
@@ -157,81 +157,87 @@ bool PiH3Diffusion::detectModelLayout() {
 }
 
 bool PiH3Diffusion::loadTokenizer() {
-    std::string tokPath = mTextEncoderDir + "/tokenizer.json";
-    if (!fileExists(tokPath)) {
-        tokPath = mModelPath + "/tokenizer.json";
+    std::string txtPath = mTextEncoderDir + "/tokenizer.txt";
+    if (!fileExists(txtPath)) {
+        txtPath = mModelPath + "/tokenizer.txt";
     }
-    std::ifstream ifs(tokPath);
+    std::ifstream ifs(txtPath);
     if (!ifs.is_open()) {
+        MNN_PRINT("PiH3Diffusion: tokenizer.txt not found at %s, using fallback\n", txtPath.c_str());
         return false;
     }
-    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    auto vocabPos = content.find("\"vocab\"");
-    if (vocabPos == std::string::npos)
-        return false;
-    auto braceStart = content.find('{', vocabPos);
-    if (braceStart == std::string::npos)
-        return false;
-
-    size_t i = braceStart + 1;
-    const size_t n = content.size();
-    while (i < n) {
-        while (i < n && (content[i] == ' ' || content[i] == '\n' || content[i] == '\r' || content[i] == '\t' || content[i] == ',')) ++i;
-        if (i >= n || content[i] == '}')
-            break;
-        if (content[i] != '"')
-            break;
-        ++i;
-        std::string token;
-        while (i < n && content[i] != '"') {
-            if (content[i] == '\\' && i + 1 < n) { ++i; token.push_back(content[i]); }
-            else token.push_back(content[i]);
-            ++i;
-        }
-        if (i < n && content[i] == '"')
-            ++i;
-        while (i < n && (content[i] == ' ' || content[i] == ':'))
-            ++i;
-        int id = 0;
-        bool hasDigit = false;
-        while (i < n && content[i] >= '0' && content[i] <= '9') {
-            id = id * 10 + (content[i] - '0');
-            hasDigit = true;
-            ++i;
-        }
-        if (hasDigit) mVocab[token] = id;
+    std::string line;
+    for (int i = 0; i < 3; ++i) {
+        if (!std::getline(ifs, line)) return false;
+    }
+    int vocabSize = 0;
+    if (!std::getline(ifs, line)) return false;
+    {
+        std::istringstream iss(line);
+        iss >> vocabSize;
+    }
+    if (vocabSize <= 0) vocabSize = 151669;
+    mVocab.reserve(static_cast<size_t>(vocabSize));
+    for (int id = 0; id < vocabSize && std::getline(ifs, line); ++id) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) mVocab[line] = id;
     }
     mTokenizerLoaded = !mVocab.empty();
+    MNN_PRINT("PiH3Diffusion: loaded %zu Qwen3 BPE tokens from tokenizer.txt\n", mVocab.size());
     return mTokenizerLoaded;
 }
 
 std::vector<int> PiH3Diffusion::tokenize(const std::string& text) const {
     std::vector<int> ids;
-    ids.push_back(151644); // <|im_start|>
-    if (mTokenizerLoaded) {
-        std::istringstream iss(text);
-        std::string word;
-        while (iss >> word) {
-            auto it = mVocab.find(word);
-            if (it != mVocab.end()) ids.push_back(it->second);
-            else for (unsigned char c : word) ids.push_back(static_cast<int>(c));
+    auto encodeText = [&](const std::string& raw) {
+        if (!mTokenizerLoaded) {
+            for (unsigned char c : raw) ids.push_back(static_cast<int>(c));
+            return;
         }
-    } else {
-        for (unsigned char c : text) ids.push_back(static_cast<int>(c));
-    }
+        std::string bpe;
+        bpe.reserve(raw.size() * 2);
+        for (unsigned char c : raw) {
+            if (c == ' ') { bpe.push_back(static_cast<char>(0xC4)); bpe.push_back(static_cast<char>(0xA0)); }
+            else if (c == '\n') { bpe.push_back(static_cast<char>(0xC4)); bpe.push_back(static_cast<char>(0x8A)); }
+            else bpe.push_back(static_cast<char>(c));
+        }
+        const size_t n = bpe.size();
+        size_t pos = 0;
+        while (pos < n) {
+            size_t maxLen = std::min<size_t>(32, n - pos);
+            int matchedId = -1;
+            size_t matchedLen = 0;
+            for (size_t len = maxLen; len >= 1; --len) {
+                auto it = mVocab.find(bpe.substr(pos, len));
+                if (it != mVocab.end()) { matchedId = it->second; matchedLen = len; break; }
+            }
+            if (matchedId >= 0) { ids.push_back(matchedId); pos += matchedLen; }
+            else { ids.push_back(static_cast<unsigned char>(bpe[pos])); pos += 1; }
+        }
+    };
+
+    ids.push_back(151644); // <|im_start|>
+    encodeText("user\n" + text);
     ids.push_back(151645); // <|im_end|>
-    if (ids.size() > 256) ids.resize(256);
+    encodeText("\n");
+    ids.push_back(151644); // <|im_start|>
+    encodeText("assistant\n");
+
+    if (ids.size() > 256)
+        ids.resize(256);
     return ids;
 }
 
 void PiH3Diffusion::releaseLayerMemory() {
     auto exe = ExecutorScope::Current();
-    if (exe) exe->gc(Executor::FULL);
+    if (exe)
+        exe->gc(Executor::FULL);
 }
 
 bool PiH3Diffusion::load() {
     AUTOTIME;
-    if (!detectModelLayout()) return false;
+    if (!detectModelLayout())
+        return false;
     loadTokenizer();
 
     ScheduleConfig config;
@@ -255,13 +261,14 @@ bool PiH3Diffusion::load() {
     exe->setGlobalExecutorConfig(config.type, backendConfig, config.numThread);
 
     runtime_manager_.reset(Executor::RuntimeManager::createRuntimeManager(config));
-    if (!runtime_manager_) return false;
+    if (!runtime_manager_)
+        return false;
     if (config.type == MNN_FORWARD_OPENCL) {
         runtime_manager_->setCache(mModelPath + "/.tempcache_pih3");
     }
 
-    MNN_PRINT("PiH3Diffusion ready (quant=%s, layers=%d, backend=%d, tiled_flash_attn=ON)\n",
-              mQuantTag.c_str(), mNumLayers, static_cast<int>(mBackendType));
+    MNN_PRINT("PiH3Diffusion ready (quant=%s, layers=%d, backend=%d, tiled_flash_attn=ON)\n", mQuantTag.c_str(),
+              mNumLayers, static_cast<int>(mBackendType));
     return true;
 }
 
@@ -310,11 +317,12 @@ bool PiH3Diffusion::runTextEncode(const std::string& prompt, std::vector<float>&
     cfg.dynamic = false;
 
     std::string qwenPath = mTextEncoderDir + "/llm.mnn";
-    if (!fileExists(qwenPath)) qwenPath = mModelPath + "/qwen3_vl_4b_" + mQuantTag + ".mnn";
+    if (!fileExists(qwenPath))
+        qwenPath = mModelPath + "/qwen3_vl_4b_" + mQuantTag + ".mnn";
 
-    std::unique_ptr<Module> qwenMod(
-        Module::load({"input_ids", "attention_mask", "position_ids", "past_key_values", "logits_index", "deepstack_embeds"},
-                     {"hidden_states", "presents"}, qwenPath.c_str(), runtime_manager_, &cfg));
+    std::unique_ptr<Module> qwenMod(Module::load(
+        {"input_ids", "attention_mask", "position_ids", "past_key_values", "logits_index", "deepstack_embeds"},
+        {"hidden_states", "presents"}, qwenPath.c_str(), runtime_manager_, &cfg));
     if (!qwenMod) {
         MNN_ERROR("PiH3Diffusion: failed to load Qwen3-VL-4B MNN at %s\n", qwenPath.c_str());
         return false;
@@ -329,7 +337,8 @@ bool PiH3Diffusion::runTextEncode(const std::string& prompt, std::vector<float>&
     for (int t = 0; t < seqLenOut; ++t) {
         std::vector<float> mask(t + 1, 0.0f);
         int pos3[3] = {t, t, t};
-        auto vIn = _Const(inputEmbeds.data() + static_cast<size_t>(t) * qwenDim, {1, 1, qwenDim}, NCHW, halide_type_of<float>());
+        auto vIn = _Const(inputEmbeds.data() + static_cast<size_t>(t) * qwenDim, {1, 1, qwenDim}, NCHW,
+                          halide_type_of<float>());
         auto vMask = _Const(mask.data(), {1, 1, 1, t + 1}, NCHW, halide_type_of<float>());
         auto vPos = _Const(pos3, {3, 1}, NCHW, halide_type_of<int>());
         auto vIdx = _Const(&zeroIdx, {1}, NCHW, halide_type_of<int>());
@@ -352,14 +361,17 @@ bool PiH3Diffusion::runTextEncode(const std::string& prompt, std::vector<float>&
 
     // 3. Project [1, L, 2560] -> [1, L, 5120] via ClipProj v3.1
     std::string projPath = mModelPath + "/text_proj_" + mQuantTag + ".mnn";
-    if (!fileExists(projPath)) projPath = mModelPath + "/text_proj.mnn";
+    if (!fileExists(projPath))
+        projPath = mModelPath + "/text_proj.mnn";
     std::unique_ptr<Module> projMod(
         Module::load({"qwen_hidden"}, {"text_embeds"}, projPath.c_str(), runtime_manager_, &cfg));
-    if (!projMod) return false;
+    if (!projMod)
+        return false;
 
     auto vQwen = _Const(qwenBuf.data(), {1, seqLenOut, qwenDim}, NCHW, halide_type_of<float>());
     auto projOuts = projMod->onForward({vQwen});
-    if (projOuts.empty() || !projOuts[0].get()) return false;
+    if (projOuts.empty() || !projOuts[0].get())
+        return false;
 
     textEmbedsOut.resize(static_cast<size_t>(seqLenOut) * kTextDim);
     std::memcpy(textEmbedsOut.data(), projOuts[0]->readMap<float>(), textEmbedsOut.size() * sizeof(float));
@@ -373,7 +385,8 @@ bool PiH3Diffusion::runVideoVaeEncode(const std::string& imagePath, int width, i
                                       std::vector<float>& latentOut) {
     AUTOTIME;
     auto img = imread(imagePath);
-    if (!img.get()) return false;
+    if (!img.get())
+        return false;
     img = resize(img, {width, height});
     img = cvtColor(img, COLOR_BGR2RGB);
     const uint8_t* ptr = img->readMap<uint8_t>();
@@ -389,13 +402,16 @@ bool PiH3Diffusion::runVideoVaeEncode(const std::string& imagePath, int width, i
     cfg.shapeMutable = true;
     cfg.dynamic = false;
     std::string vaePath = mModelPath + "/video_vae_encoder_" + mQuantTag + ".mnn";
-    if (!fileExists(vaePath)) vaePath = mModelPath + "/video_vae_encoder.mnn";
+    if (!fileExists(vaePath))
+        vaePath = mModelPath + "/video_vae_encoder.mnn";
     std::unique_ptr<Module> vaeMod(Module::load({"image"}, {"latent"}, vaePath.c_str(), runtime_manager_, &cfg));
-    if (!vaeMod) return false;
+    if (!vaeMod)
+        return false;
 
     auto vImg = _Const(chw.data(), {1, 3, 1, height, width}, NCHW, halide_type_of<float>());
     auto outs = vaeMod->onForward({vImg});
-    if (outs.empty() || !outs[0].get()) return false;
+    if (outs.empty() || !outs[0].get())
+        return false;
 
     auto info = outs[0]->getInfo();
     latentOut.resize(info->size);
@@ -429,12 +445,12 @@ void PiH3Diffusion::computeMMRoPE(int tLat, int hTok, int wTok, int audioTokens,
             double at = pt * invFreq[k];
             double ah = ph * invFreq[k];
             double aw = pw * invFreq[k];
-            cRow[k]                     = cRow[half + k]                     = static_cast<float>(std::cos(at));
-            sRow[k]                     = sRow[half + k]                     = static_cast<float>(std::sin(at));
-            cRow[kRopeFreqDim + k]      = cRow[half + kRopeFreqDim + k]      = static_cast<float>(std::cos(ah));
-            sRow[kRopeFreqDim + k]      = sRow[half + kRopeFreqDim + k]      = static_cast<float>(std::sin(ah));
-            cRow[2 * kRopeFreqDim + k]  = cRow[half + 2 * kRopeFreqDim + k]  = static_cast<float>(std::cos(aw));
-            sRow[2 * kRopeFreqDim + k]  = sRow[half + 2 * kRopeFreqDim + k]  = static_cast<float>(std::sin(aw));
+            cRow[k] = cRow[half + k] = static_cast<float>(std::cos(at));
+            sRow[k] = sRow[half + k] = static_cast<float>(std::sin(at));
+            cRow[kRopeFreqDim + k] = cRow[half + kRopeFreqDim + k] = static_cast<float>(std::cos(ah));
+            sRow[kRopeFreqDim + k] = sRow[half + kRopeFreqDim + k] = static_cast<float>(std::sin(ah));
+            cRow[2 * kRopeFreqDim + k] = cRow[half + 2 * kRopeFreqDim + k] = static_cast<float>(std::cos(aw));
+            sRow[2 * kRopeFreqDim + k] = sRow[half + 2 * kRopeFreqDim + k] = static_cast<float>(std::sin(aw));
         }
     };
 
@@ -464,7 +480,8 @@ bool PiH3Diffusion::loadAdaLnTableForLayer(int layerIdx, float tVal, std::vector
 
     std::string tablePath = mModelPath + "/adaln_t_table.bin";
     std::ifstream ifs(tablePath, std::ios::binary);
-    if (!ifs.is_open()) return false;
+    if (!ifs.is_open())
+        return false;
 
     int32_t header[2] = {0, 0};
     ifs.read(reinterpret_cast<char*>(header), sizeof(header));
@@ -476,7 +493,10 @@ bool PiH3Diffusion::loadAdaLnTableForLayer(int layerIdx, float tVal, std::vector
     float bestDist = std::fabs(tValues[0] - tVal);
     for (int b = 1; b < numBins; ++b) {
         float d = std::fabs(tValues[b] - tVal);
-        if (d < bestDist) { bestDist = d; bestBin = b; }
+        if (d < bestDist) {
+            bestDist = d;
+            bestBin = b;
+        }
     }
 
     const size_t headerBytes = sizeof(header) + static_cast<size_t>(numBins) * sizeof(float);
@@ -530,9 +550,12 @@ bool PiH3Diffusion::runDitLayerStreaming(const PiH3Request& req, const std::vect
 
     // Packed sequence order: [TEXT (tag=1), AUDIO (tag=2), VIDEO (tag=0)]
     std::vector<int> modalityIds(totalTokens, 0);
-    for (int i = 0; i < textLen; ++i) modalityIds[i] = 1;
-    for (int i = 0; i < audioTokens; ++i) modalityIds[textLen + i] = 2;
-    for (int i = 0; i < videoTokens; ++i) modalityIds[textLen + audioTokens + i] = 0;
+    for (int i = 0; i < textLen; ++i)
+        modalityIds[i] = 1;
+    for (int i = 0; i < audioTokens; ++i)
+        modalityIds[textLen + i] = 2;
+    for (int i = 0; i < videoTokens; ++i)
+        modalityIds[textLen + audioTokens + i] = 0;
 
     // Official pi-H3 1.5 schedule: max_raw_t=1.0, final_step_size_scale=0.5
     const int steps = (req.steps <= 2) ? 2 : 4;
@@ -582,14 +605,16 @@ bool PiH3Diffusion::runDitLayerStreaming(const PiH3Request& req, const std::vect
                 inProjPath = mModelPath + "/dit_in_proj.mnn";
             std::unique_ptr<Module> inMod(Module::load({"video_latents", "audio_latents", "text_embeds"},
                                                        {"hidden_states"}, inProjPath.c_str(), runtime_manager_, &cfg));
-            if (!inMod) return false;
+            if (!inMod)
+                return false;
 
             auto vVid = _Const(videoLatent.data(), {1, videoTokens, videoPatchDim}, NCHW, halide_type_of<float>());
             auto vAud = _Const(audioLatent.data(), {1, std::max(1, audioTokens), kAudioInChannels}, NCHW,
                                halide_type_of<float>());
             auto vTxt = _Const(textEmbeds.data(), {1, textLen, kTextDim}, NCHW, halide_type_of<float>());
             auto outs = inMod->onForward({vVid, vAud, vTxt});
-            if (outs.empty() || !outs[0].get()) return false;
+            if (outs.empty() || !outs[0].get())
+                return false;
             const float* rawOut = outs[0]->readMap<float>();
             // dit_in_proj outputs [VIDEO, AUDIO, TEXT]; reorder to official [TEXT, AUDIO, VIDEO]
             const size_t rowBytes = kHiddenSize * sizeof(float);
@@ -598,11 +623,11 @@ bool PiH3Diffusion::runDitLayerStreaming(const PiH3Request& req, const std::vect
             const size_t tOff = static_cast<size_t>(videoTokens + std::max(1, audioTokens)) * kHiddenSize;
             std::memcpy(hidden.data(), rawOut + tOff, static_cast<size_t>(textLen) * rowBytes);
             if (audioTokens > 0) {
-                std::memcpy(hidden.data() + static_cast<size_t>(textLen) * kHiddenSize,
-                            rawOut + aOff, static_cast<size_t>(audioTokens) * rowBytes);
+                std::memcpy(hidden.data() + static_cast<size_t>(textLen) * kHiddenSize, rawOut + aOff,
+                            static_cast<size_t>(audioTokens) * rowBytes);
             }
-            std::memcpy(hidden.data() + static_cast<size_t>(textLen + audioTokens) * kHiddenSize,
-                        rawOut + vOff, static_cast<size_t>(videoTokens) * rowBytes);
+            std::memcpy(hidden.data() + static_cast<size_t>(textLen + audioTokens) * kHiddenSize, rawOut + vOff,
+                        static_cast<size_t>(videoTokens) * rowBytes);
             outs.clear();
             inMod.reset();
             releaseLayerMemory();
@@ -643,9 +668,8 @@ bool PiH3Diffusion::runDitLayerStreaming(const PiH3Request& req, const std::vect
             std::vector<float> qBuf(qkvElems), kBuf(qkvElems), vBuf(qkvElems);
             {
                 std::string qkvPath = formatSplitFilename(mModelPath, layer, "qkv", mQuantTag);
-                std::unique_ptr<Module> qkvMod(
-                    Module::load({"hidden_states", "adaln_mod", "modality_ids"}, {"q", "k", "v"},
-                                 qkvPath.c_str(), runtime_manager_, &cfg));
+                std::unique_ptr<Module> qkvMod(Module::load({"hidden_states", "adaln_mod", "modality_ids"},
+                                                            {"q", "k", "v"}, qkvPath.c_str(), runtime_manager_, &cfg));
                 if (!qkvMod) {
                     MNN_ERROR("PiH3Diffusion: failed to load %s\n", qkvPath.c_str());
                     return false;
@@ -653,20 +677,25 @@ bool PiH3Diffusion::runDitLayerStreaming(const PiH3Request& req, const std::vect
                 auto vMod = _Const(adalnMod.data(), {3, 6, kHiddenSize}, NCHW, halide_type_of<float>());
                 for (int off = 0; off < totalTokens; off += ffnChunk) {
                     int len = std::min(ffnChunk, totalTokens - off);
-                    auto vH = _Const(hidden.data() + static_cast<size_t>(off) * kHiddenSize, {1, len, kHiddenSize}, NCHW, halide_type_of<float>());
+                    auto vH = _Const(hidden.data() + static_cast<size_t>(off) * kHiddenSize, {1, len, kHiddenSize},
+                                     NCHW, halide_type_of<float>());
                     auto vMids = _Const(modalityIds.data() + off, {len}, NCHW, halide_type_of<int>());
                     auto outs = qkvMod->onForward({vH, vMod, vMids});
-                    if (outs.size() < 3) return false;
+                    if (outs.size() < 3)
+                        return false;
                     const float* pq = outs[0]->readMap<float>();
                     const float* pk = outs[1]->readMap<float>();
                     const float* pv = outs[2]->readMap<float>();
                     for (int h = 0; h < kNumHeads; ++h) {
                         std::memcpy(qBuf.data() + (static_cast<size_t>(h) * totalTokens + off) * kHeadDim,
-                                    pq + static_cast<size_t>(h) * len * kHeadDim, static_cast<size_t>(len) * kHeadDim * sizeof(float));
+                                    pq + static_cast<size_t>(h) * len * kHeadDim,
+                                    static_cast<size_t>(len) * kHeadDim * sizeof(float));
                         std::memcpy(kBuf.data() + (static_cast<size_t>(h) * totalTokens + off) * kHeadDim,
-                                    pk + static_cast<size_t>(h) * len * kHeadDim, static_cast<size_t>(len) * kHeadDim * sizeof(float));
+                                    pk + static_cast<size_t>(h) * len * kHeadDim,
+                                    static_cast<size_t>(len) * kHeadDim * sizeof(float));
                         std::memcpy(vBuf.data() + (static_cast<size_t>(h) * totalTokens + off) * kHeadDim,
-                                    pv + static_cast<size_t>(h) * len * kHeadDim, static_cast<size_t>(len) * kHeadDim * sizeof(float));
+                                    pv + static_cast<size_t>(h) * len * kHeadDim,
+                                    static_cast<size_t>(len) * kHeadDim * sizeof(float));
                     }
                 }
                 qkvMod.reset();
@@ -700,23 +729,24 @@ bool PiH3Diffusion::runDitLayerStreaming(const PiH3Request& req, const std::vect
                     for (int i = 0; i < bq; ++i) {
                         float* dst = attnOut.data() + static_cast<size_t>(qOff + i) * kInnerDim;
                         for (int h = 0; h < kNumHeads; ++h) {
-                            std::memcpy(dst + h * kHeadDim,
-                                        po + (static_cast<size_t>(h) * bq + i) * kHeadDim,
+                            std::memcpy(dst + h * kHeadDim, po + (static_cast<size_t>(h) * bq + i) * kHeadDim,
                                         kHeadDim * sizeof(float));
                         }
                     }
                 }
             }
-            qBuf.clear(); qBuf.shrink_to_fit();
-            kBuf.clear(); kBuf.shrink_to_fit();
-            vBuf.clear(); vBuf.shrink_to_fit();
+            qBuf.clear();
+            qBuf.shrink_to_fit();
+            kBuf.clear();
+            kBuf.shrink_to_fit();
+            vBuf.clear();
+            vBuf.shrink_to_fit();
 
             // 2c. OutProj + Chunked SwiGLU FFN
             {
                 std::string ffnPath = formatSplitFilename(mModelPath, layer, "ffn", mQuantTag);
-                std::unique_ptr<Module> ffnMod(
-                    Module::load({"hidden_states", "attn_out", "adaln_mod", "modality_ids"}, {"hidden_out"},
-                                 ffnPath.c_str(), runtime_manager_, &cfg));
+                std::unique_ptr<Module> ffnMod(Module::load({"hidden_states", "attn_out", "adaln_mod", "modality_ids"},
+                                                            {"hidden_out"}, ffnPath.c_str(), runtime_manager_, &cfg));
                 if (!ffnMod) {
                     MNN_ERROR("PiH3Diffusion: failed to load %s\n", ffnPath.c_str());
                     return false;
@@ -724,13 +754,16 @@ bool PiH3Diffusion::runDitLayerStreaming(const PiH3Request& req, const std::vect
                 auto vMod = _Const(adalnMod.data(), {3, 6, kHiddenSize}, NCHW, halide_type_of<float>());
                 for (int off = 0; off < totalTokens; off += ffnChunk) {
                     int len = std::min(ffnChunk, totalTokens - off);
-                    auto vH = _Const(hidden.data() + static_cast<size_t>(off) * kHiddenSize, {1, len, kHiddenSize}, NCHW, halide_type_of<float>());
-                    auto vA = _Const(attnOut.data() + static_cast<size_t>(off) * kInnerDim, {1, len, kInnerDim}, NCHW, halide_type_of<float>());
+                    auto vH = _Const(hidden.data() + static_cast<size_t>(off) * kHiddenSize, {1, len, kHiddenSize},
+                                     NCHW, halide_type_of<float>());
+                    auto vA = _Const(attnOut.data() + static_cast<size_t>(off) * kInnerDim, {1, len, kInnerDim}, NCHW,
+                                     halide_type_of<float>());
                     auto vMids = _Const(modalityIds.data() + off, {len}, NCHW, halide_type_of<int>());
                     auto outs = ffnMod->onForward({vH, vA, vMod, vMids});
-                    if (outs.empty() || !outs[0].get()) return false;
-                    std::memcpy(hidden.data() + static_cast<size_t>(off) * kHiddenSize,
-                                outs[0]->readMap<float>(), static_cast<size_t>(len) * kHiddenSize * sizeof(float));
+                    if (outs.empty() || !outs[0].get())
+                        return false;
+                    std::memcpy(hidden.data() + static_cast<size_t>(off) * kHiddenSize, outs[0]->readMap<float>(),
+                                static_cast<size_t>(len) * kHiddenSize * sizeof(float));
                 }
                 ffnMod.reset();
                 releaseLayerMemory();
@@ -742,8 +775,7 @@ bool PiH3Diffusion::runDitLayerStreaming(const PiH3Request& req, const std::vect
 
         if (step == steps - 1) {
             finalVideoFeaturesOut.resize(static_cast<size_t>(videoTokens) * kHiddenSize);
-            std::memcpy(finalVideoFeaturesOut.data(),
-                        hidden.data() + videoRowStart * kHiddenSize,
+            std::memcpy(finalVideoFeaturesOut.data(), hidden.data() + videoRowStart * kHiddenSize,
                         finalVideoFeaturesOut.size() * sizeof(float));
         }
 
@@ -754,12 +786,15 @@ bool PiH3Diffusion::runDitLayerStreaming(const PiH3Request& req, const std::vect
                 outProjPath = mModelPath + "/dit_out_proj.mnn";
             std::unique_ptr<Module> outMod(Module::load({"hidden_states"}, {"video_vel", "audio_vel"},
                                                         outProjPath.c_str(), runtime_manager_, &cfg));
-            if (!outMod) return false;
+            if (!outMod)
+                return false;
 
             // Project video tokens
-            auto vVidH = _Const(hidden.data() + videoRowStart * kHiddenSize, {1, videoTokens, kHiddenSize}, NCHW, halide_type_of<float>());
+            auto vVidH = _Const(hidden.data() + videoRowStart * kHiddenSize, {1, videoTokens, kHiddenSize}, NCHW,
+                                halide_type_of<float>());
             auto vOuts = outMod->onForward({vVidH});
-            if (vOuts.empty() || !vOuts[0].get()) return false;
+            if (vOuts.empty() || !vOuts[0].get())
+                return false;
             const float* vVel = vOuts[0]->readMap<float>();
             for (size_t i = 0; i < videoLatent.size(); ++i) {
                 videoLatent[i] += dtVideo * vVel[i];
@@ -767,7 +802,8 @@ bool PiH3Diffusion::runDitLayerStreaming(const PiH3Request& req, const std::vect
 
             // Project audio tokens
             if (audioTokens > 0) {
-                auto vAudH = _Const(hidden.data() + audioRowStart * kHiddenSize, {1, audioTokens, kHiddenSize}, NCHW, halide_type_of<float>());
+                auto vAudH = _Const(hidden.data() + audioRowStart * kHiddenSize, {1, audioTokens, kHiddenSize}, NCHW,
+                                    halide_type_of<float>());
                 auto aOuts = outMod->onForward({vAudH});
                 if (aOuts.size() >= 2 && aOuts[1].get()) {
                     const float* aVel = aOuts[1]->readMap<float>();
@@ -807,7 +843,8 @@ bool PiH3Diffusion::runDwdDecode(const std::vector<float>& videoFeatures, int tL
 
     std::unique_ptr<Module> dwdMod(
         Module::load({"video_features"}, {"rgb_frames"}, dwdPath.c_str(), runtime_manager_, &cfg));
-    if (!dwdMod) return false;
+    if (!dwdMod)
+        return false;
 
     const int hTok = hLat / kPatchH;
     const int wTok = wLat / kPatchW;
@@ -830,7 +867,8 @@ bool PiH3Diffusion::runDwdDecode(const std::vector<float>& videoFeatures, int tL
         const float* chunkPtr = videoFeatures.data() + static_cast<size_t>(t) * tokensPerLatentFrame * kHiddenSize;
         auto vFeat = _Const(chunkPtr, {1, 1, hTok, wTok, kHiddenSize}, NCHW, halide_type_of<float>());
         auto outs = dwdMod->onForward({vFeat});
-        if (outs.empty() || !outs[0].get()) return false;
+        if (outs.empty() || !outs[0].get())
+            return false;
         const float* rgbChunk = outs[0]->readMap<float>();
         for (int f = 0; f < kTemporalDownsample; ++f) {
             saveRgbFramePng(rgbChunk + static_cast<size_t>(f) * framePixels, height, width,
@@ -857,7 +895,8 @@ bool PiH3Diffusion::runAudioVaeDecode(const std::vector<float>& audioLatent, int
 
     std::unique_ptr<Module> audioMod(
         Module::load({"audio_latent"}, {"waveform"}, audioPath.c_str(), runtime_manager_, &cfg));
-    if (!audioMod) return true;
+    if (!audioMod)
+        return true;
 
     auto vAud = _Const(audioLatent.data(), {1, audioTokens, kAudioInChannels}, NCHW, halide_type_of<float>());
     auto outs = audioMod->onForward({vAud});
@@ -912,14 +951,22 @@ bool PiH3Diffusion::runPiH3(const PiH3Request& req, PiH3ProgressCallback progres
     std::vector<float> firstLatent, lastLatent;
     if (req.mode == PiH3Mode::I2VA || req.mode == PiH3Mode::FL2VA) {
         if (progressCb) {
-            PiH3Progress p; p.stage = "vae_encode"; p.overallPercent = 8; p.message = "Encoding first frame..."; progressCb(p);
+            PiH3Progress p;
+            p.stage = "vae_encode";
+            p.overallPercent = 8;
+            p.message = "Encoding first frame...";
+            progressCb(p);
         }
         if (!runVideoVaeEncode(req.firstFramePath, req.width, req.height, firstLatent))
             return false;
     }
     if (req.mode == PiH3Mode::FL2VA) {
         if (progressCb) {
-            PiH3Progress p; p.stage = "vae_encode"; p.overallPercent = 12; p.message = "Encoding last frame..."; progressCb(p);
+            PiH3Progress p;
+            p.stage = "vae_encode";
+            p.overallPercent = 12;
+            p.message = "Encoding last frame...";
+            progressCb(p);
         }
         if (!runVideoVaeEncode(req.lastFramePath, req.width, req.height, lastLatent))
             return false;
@@ -944,14 +991,22 @@ bool PiH3Diffusion::runPiH3(const PiH3Request& req, PiH3ProgressCallback progres
 
     if (req.enableAudio && !finalAudioLatent.empty()) {
         if (progressCb) {
-            PiH3Progress p; p.stage = "audio_decode"; p.overallPercent = 96; p.message = "Decoding 32kHz stereo audio..."; progressCb(p);
+            PiH3Progress p;
+            p.stage = "audio_decode";
+            p.overallPercent = 96;
+            p.message = "Decoding 32kHz stereo audio...";
+            progressCb(p);
         }
         int audioTokens = static_cast<int>(finalAudioLatent.size() / kAudioInChannels);
         runAudioVaeDecode(finalAudioLatent, audioTokens, req.outputDir + "/audio.wav");
     }
 
     if (progressCb) {
-        PiH3Progress p; p.stage = "done"; p.overallPercent = 100; p.message = "Inference complete"; progressCb(p);
+        PiH3Progress p;
+        p.stage = "done";
+        p.overallPercent = 100;
+        p.message = "Inference complete";
+        progressCb(p);
     }
     return true;
 }
@@ -977,7 +1032,10 @@ bool PiH3Diffusion::runVideo(const std::string& prompt, const std::string& outpu
     req.frames = frames;
     req.steps = steps;
     req.seed = seed;
-    return runPiH3(req, [&](const PiH3Progress& p) { if (progressCallback) progressCallback(p.overallPercent); });
+    return runPiH3(req, [&](const PiH3Progress& p) {
+        if (progressCallback)
+            progressCallback(p.overallPercent);
+    });
 }
 
 bool PiH3Diffusion::runImageToVideo(const std::string& prompt, const std::string& inputImagePath,
@@ -993,7 +1051,10 @@ bool PiH3Diffusion::runImageToVideo(const std::string& prompt, const std::string
     req.frames = frames;
     req.steps = steps;
     req.seed = seed;
-    return runPiH3(req, [&](const PiH3Progress& p) { if (progressCallback) progressCallback(p.overallPercent); });
+    return runPiH3(req, [&](const PiH3Progress& p) {
+        if (progressCallback)
+            progressCallback(p.overallPercent);
+    });
 }
 
 } // namespace DIFFUSION
