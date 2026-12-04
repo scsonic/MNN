@@ -453,7 +453,8 @@ bool PiH3Diffusion::runVideoVaeEncode(const std::string& imagePath, int width, i
     return true;
 }
 
-// Official MiniMaxH3RotaryPosEmbed: packed order [TEXT, AUDIO, VIDEO], 96 rotary dims (3 * 16 * 2)
+// Official MiniMaxH3RotaryPosEmbed + MiniMaxH3PrepareLayoutStep.build_packed_sequence:
+// packed order [TEXT, AUDIO, VIDEO], 96 rotary dims (3 * 16 * 2)
 void PiH3Diffusion::computeMMRoPE(int tLat, int hTok, int wTok, int audioTokens, int textTokens,
                                   std::vector<float>& cosOut, std::vector<float>& sinOut) const {
     const int videoTokens = tLat * hTok * wTok;
@@ -463,6 +464,35 @@ void PiH3Diffusion::computeMMRoPE(int tLat, int hTok, int wTok, int audioTokens,
     std::vector<double> invFreq(kRopeFreqDim);
     for (int i = 0; i < kRopeFreqDim; ++i) {
         invFreq[i] = 1.0 / std::pow(theta, (2.0 * i) / static_cast<double>(2 * kRopeFreqDim));
+    }
+
+    // Official aspect-normalized spatial grid scaled by 32.0:
+    // ratio = dim / sqrt(H*W), left = (1 - ratio) / 2, linspace(left, left + ratio, tok, endpoint=False) * 32.0
+    const double hLat = static_cast<double>(hTok * kPatchH);
+    const double wLat = static_cast<double>(wTok * kPatchW);
+    const double sqrtArea = std::sqrt(hLat * wLat);
+    const double hRatio = hLat / sqrtArea;
+    const double wRatio = wLat / sqrtArea;
+    const double hLeft = (1.0 - hRatio) * 0.5;
+    const double wLeft = (1.0 - wRatio) * 0.5;
+
+    std::vector<double> hGrid(hTok), wGrid(wTok);
+    for (int h = 0; h < hTok; ++h) {
+        hGrid[h] = (hLeft + static_cast<double>(h) * (hRatio / static_cast<double>(hTok))) * 32.0;
+    }
+    for (int w = 0; w < wTok; ++w) {
+        wGrid[w] = (wLeft + static_cast<double>(w) * (wRatio / static_cast<double>(wTok))) * 32.0;
+    }
+
+    // Official non-uniform video temporal grid starting at origin = textTokens:
+    // spans[i] = (5/3) * (1, 4, 4, 4, 4)[i % 5]
+    static const double kFramesPerLatent[5] = {1.0, 4.0, 4.0, 4.0, 4.0};
+    const double kRopeFrameRescale = 5.0 / 3.0;
+    std::vector<double> tGrid(tLat, static_cast<double>(textTokens));
+    double accum = static_cast<double>(textTokens);
+    for (int t = 0; t < tLat; ++t) {
+        tGrid[t] = accum;
+        accum += kRopeFrameRescale * kFramesPerLatent[t % 5];
     }
 
     cosOut.resize(static_cast<size_t>(totalTokens) * kRopeRotDim);
@@ -486,20 +516,24 @@ void PiH3Diffusion::computeMMRoPE(int tLat, int hTok, int wTok, int audioTokens,
     };
 
     int idx = 0;
-    // 1. Text tokens
+    // 1. Text tokens: (tx, 0, 0)
     for (int tx = 0; tx < textTokens; ++tx) {
         fillRow(idx++, static_cast<double>(tx), 0.0, 0.0);
     }
-    // 2. Audio tokens
+    // 2. Audio tokens: channel-major, time = textTokens + a, height = 0, width = wGrid[0] / wGrid[-1]
+    const int audioPerCh = std::max(1, audioTokens / 2);
     for (int a = 0; a < audioTokens; ++a) {
-        double p = static_cast<double>(a) * (static_cast<double>(tLat) / std::max(1, audioTokens));
-        fillRow(idx++, p, 0.0, 0.0);
+        int ch = a / audioPerCh;
+        int posInCh = a % audioPerCh;
+        double pt = static_cast<double>(textTokens + posInCh);
+        double pw = (ch == 0) ? wGrid.front() : wGrid.back();
+        fillRow(idx++, pt, 0.0, pw);
     }
-    // 3. Video tokens
+    // 3. Video tokens: (tGrid[t], hGrid[h], wGrid[w])
     for (int t = 0; t < tLat; ++t) {
         for (int h = 0; h < hTok; ++h) {
             for (int w = 0; w < wTok; ++w) {
-                fillRow(idx++, static_cast<double>(t), static_cast<double>(h), static_cast<double>(w));
+                fillRow(idx++, tGrid[t], hGrid[h], wGrid[w]);
             }
         }
     }
