@@ -134,6 +134,8 @@ typedef enum {
     STABLE_DIFFUSION_ZIMAGE = 3,
     LONGCAT_IMAGE_EDIT = 4,
     FLUX2_KLEIN_DIFFUSION = 5,
+    WAN2_1_T2V = 3,
+    PI_H3 = 5,
     DIFFUSION_MODEL_USER
 } DiffusionModelType;
 
@@ -218,6 +220,14 @@ public:
                     bool use_cfg, float cfg_scale,
                     std::function<void(int)> progressCallback) = 0;
     
+
+    virtual bool runVideo(const std::string& prompt, const std::string& outputDir, int width, int height, int frames,
+                          int steps, int seed, float cfgScale, std::function<void(int)> progressCallback);
+
+    virtual bool runImageToVideo(const std::string& prompt, const std::string& inputImagePath,
+                                 const std::string& outputDir, int width, int height, int frames,
+                                 int steps, int seed, float cfgScale, std::function<void(int)> progressCallback);
+
     virtual bool load() = 0;
 
     // Image processing utility functions (static, model-agnostic)

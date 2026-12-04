@@ -53,3 +53,9 @@ endif()
 
 add_executable(diffusion_sd35_demo ${CMAKE_CURRENT_LIST_DIR}/diffusion_sd35_demo.cpp)
 target_link_libraries(diffusion_sd35_demo  ${MNN_DEPS})
+
+add_executable(cosmos3_diffusion_demo ${CMAKE_CURRENT_LIST_DIR}/cosmos3_diffusion_demo.cpp)
+target_link_libraries(cosmos3_diffusion_demo ${MNN_DEPS})
+
+add_executable(pih3_diffusion_demo ${CMAKE_CURRENT_LIST_DIR}/pih3_diffusion_demo.cpp)
+target_link_libraries(pih3_diffusion_demo ${MNN_DEPS})
