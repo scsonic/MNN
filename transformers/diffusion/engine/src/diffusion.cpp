@@ -188,17 +188,6 @@ void Diffusion::generateLatentNoise(float* dst, int size, int seed) {
     for (int i = 0; i < size; ++i) dst[i] = rng.randn();
 }
 
-// ===== Factory Methods =====
-
-Diffusion* Diffusion::createDiffusion(std::string modelPath, DiffusionModelType modelType, MNNForwardType backendType, int memoryMode) {
-    if (modelType == SANA_DIFFUSION) {
-        return new SanaDiffusion(modelPath, modelType, backendType, memoryMode);
-    } else if (modelType == STABLE_DIFFUSION_ZIMAGE) {
-        return new ZImageDiffusion(modelPath, modelType, backendType, memoryMode, 0, 0, true, false, GPU_MEMORY_AUTO, PRECISION_AUTO, CFG_MODE_AUTO, 4);
-    } else if (modelType == LONGCAT_IMAGE_EDIT) {
-        return new LongCatDiffusion(modelPath, modelType, backendType, memoryMode, 0, 0, true, false, GPU_MEMORY_AUTO, PRECISION_AUTO, CFG_MODE_AUTO, 4);
-    } else if (modelType == FLUX2_KLEIN_DIFFUSION) {
-        return new Flux2KleinDiffusion(modelPath, modelType, backendType, memoryMode, 0, 0, true, false, GPU_MEMORY_AUTO, PRECISION_AUTO, CFG_MODE_AUTO, 4);
 bool Diffusion::runImageToVideo(const std::string& prompt, const std::string& inputImagePath,
                                 const std::string& outputDir, int width, int height, int frames,
                                 int steps, int seed, float cfgScale, std::function<void(int)> progressCallback) {
@@ -216,18 +205,24 @@ bool Diffusion::runImageToVideo(const std::string& prompt, const std::string& in
     return false;
 }
 
-// Factory Method
+// ===== Factory Methods =====
+
 Diffusion* Diffusion::createDiffusion(std::string modelPath, DiffusionModelType modelType, MNNForwardType backendType, int memoryMode) {
     if (modelType == SANA_DIFFUSION) {
         return new SanaDiffusion(modelPath, modelType, backendType, memoryMode);
+    } else if (modelType == STABLE_DIFFUSION_ZIMAGE) {
+        return new ZImageDiffusion(modelPath, modelType, backendType, memoryMode, 0, 0, true, false, GPU_MEMORY_AUTO, PRECISION_AUTO, CFG_MODE_AUTO, 4);
+    } else if (modelType == LONGCAT_IMAGE_EDIT) {
+        return new LongCatDiffusion(modelPath, modelType, backendType, memoryMode, 0, 0, true, false, GPU_MEMORY_AUTO, PRECISION_AUTO, CFG_MODE_AUTO, 4);
+    } else if (modelType == FLUX2_KLEIN_DIFFUSION) {
+        return new Flux2KleinDiffusion(modelPath, modelType, backendType, memoryMode, 0, 0, true, false, GPU_MEMORY_AUTO, PRECISION_AUTO, CFG_MODE_AUTO, 4);
     }
 #if __has_include("diffusion/wan_diffusion.hpp")
     else if (modelType == WAN2_1_T2V) {
         return new WanDiffusion(modelPath, modelType, backendType, memoryMode);
     }
 #endif
-    else if (false) {
-    } else if (modelType == PI_H3) {
+    else if (modelType == PI_H3) {
         return new PiH3Diffusion(modelPath, modelType, backendType, memoryMode);
     } else {
         return new StableDiffusion(modelPath, modelType, backendType, memoryMode);
