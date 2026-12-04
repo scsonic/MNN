@@ -220,10 +220,13 @@ bool Diffusion::runImageToVideo(const std::string& prompt, const std::string& in
 Diffusion* Diffusion::createDiffusion(std::string modelPath, DiffusionModelType modelType, MNNForwardType backendType, int memoryMode) {
     if (modelType == SANA_DIFFUSION) {
         return new SanaDiffusion(modelPath, modelType, backendType, memoryMode);
+    }
 #if __has_include("diffusion/wan_diffusion.hpp")
-    } else if (modelType == WAN2_1_T2V) {
+    else if (modelType == WAN2_1_T2V) {
         return new WanDiffusion(modelPath, modelType, backendType, memoryMode);
+    }
 #endif
+    else if (false) {
     } else if (modelType == PI_H3) {
         return new PiH3Diffusion(modelPath, modelType, backendType, memoryMode);
     } else {
