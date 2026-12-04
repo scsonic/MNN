@@ -28,7 +28,9 @@ class Flux2KleinDiffusion;
 #define MNN_OPEN_TIME_TRACE
 #include <MNN/AutoTime.hpp>
 #include <cv/cv.hpp>
+#if __has_include("diffusion/wan_diffusion.hpp")
 #include "diffusion/wan_diffusion.hpp"
+#endif
 #include "diffusion/pih3_diffusion.hpp"
 
 #if defined(_MSC_VER)
@@ -220,6 +222,7 @@ Diffusion* Diffusion::createDiffusion(std::string modelPath, DiffusionModelType 
         return new SanaDiffusion(modelPath, modelType, backendType, memoryMode);
     } else if (modelType == WAN2_1_T2V) {
         return new WanDiffusion(modelPath, modelType, backendType, memoryMode);
+#endif
     } else if (modelType == PI_H3) {
         return new PiH3Diffusion(modelPath, modelType, backendType, memoryMode);
     } else {
