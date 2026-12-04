@@ -188,6 +188,21 @@ void Diffusion::generateLatentNoise(float* dst, int size, int seed) {
     for (int i = 0; i < size; ++i) dst[i] = rng.randn();
 }
 
+bool Diffusion::runVideo(const std::string& prompt, const std::string& outputDir, int width, int height, int frames,
+                         int steps, int seed, float cfgScale, std::function<void(int)> progressCallback) {
+    (void)prompt;
+    (void)outputDir;
+    (void)width;
+    (void)height;
+    (void)frames;
+    (void)steps;
+    (void)seed;
+    (void)cfgScale;
+    (void)progressCallback;
+    MNN_ERROR("This diffusion model does not support text-to-video generation.\n");
+    return false;
+}
+
 bool Diffusion::runImageToVideo(const std::string& prompt, const std::string& inputImagePath,
                                 const std::string& outputDir, int width, int height, int frames,
                                 int steps, int seed, float cfgScale, std::function<void(int)> progressCallback) {
