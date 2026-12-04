@@ -286,10 +286,19 @@ bool PiH3Diffusion::runTextEncode(const std::string& prompt, std::vector<float>&
     if (!fileExists(unifiedPath))
         unifiedPath = mModelPath + "/qwen3_vl_4b_clipproj_v31_int8.mnn";
     if (fileExists(unifiedPath)) {
-        MNN_PRINT("PiH3Diffusion: running unified tapped Qwen3-VL-4B + ClipProj v3.1 (%s, seq=%d)\n",
+        MNN_PRINT("PiH3Diffusion: running unified tapped Qwen3-VL-4B + ClipProj v3.1 FP32 (%s, seq=%d)\n",
                   unifiedPath.c_str(), seqLenOut);
+        // Unnormalized layer-24 hidden states + sink_out (~16366) overflow OpenCL FP16; run in CPU FP32 (fast for L<=256)
+        ScheduleConfig cpuCfg;
+        BackendConfig cpuBackendCfg;
+        cpuCfg.type = MNN_FORWARD_CPU;
+        cpuCfg.numThread = 6;
+        cpuBackendCfg.precision = BackendConfig::Precision_High;
+        cpuBackendCfg.memory = BackendConfig::Memory_Low;
+        cpuCfg.backendConfig = &cpuBackendCfg;
+        std::shared_ptr<Executor::RuntimeManager> cpuRt(Executor::RuntimeManager::createRuntimeManager(cpuCfg));
         std::unique_ptr<Module> encMod(
-            Module::load({"input_ids"}, {"text_embeds"}, unifiedPath.c_str(), runtime_manager_, &cfg));
+            Module::load({"input_ids"}, {"text_embeds"}, unifiedPath.c_str(), cpuRt, &cfg));
         if (!encMod) {
             MNN_ERROR("PiH3Diffusion: failed to load unified text encoder %s\n", unifiedPath.c_str());
             return false;
@@ -307,6 +316,7 @@ bool PiH3Diffusion::runTextEncode(const std::string& prompt, std::vector<float>&
         std::memcpy(textEmbedsOut.data(), ptr, textEmbedsOut.size() * sizeof(float));
         outs.clear();
         encMod.reset();
+        cpuRt.reset();
         releaseLayerMemory();
         return true;
     }
