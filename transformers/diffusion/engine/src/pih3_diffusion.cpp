@@ -168,19 +168,24 @@ bool PiH3Diffusion::loadTokenizer() {
     }
     std::string line;
     for (int i = 0; i < 3; ++i) {
-        if (!std::getline(ifs, line)) return false;
+        if (!std::getline(ifs, line))
+            return false;
     }
     int vocabSize = 0;
-    if (!std::getline(ifs, line)) return false;
+    if (!std::getline(ifs, line))
+        return false;
     {
         std::istringstream iss(line);
         iss >> vocabSize;
     }
-    if (vocabSize <= 0) vocabSize = 151669;
+    if (vocabSize <= 0)
+        vocabSize = 151669;
     mVocab.reserve(static_cast<size_t>(vocabSize));
     for (int id = 0; id < vocabSize && std::getline(ifs, line); ++id) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (!line.empty()) mVocab[line] = id;
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (!line.empty())
+            mVocab[line] = id;
     }
     mTokenizerLoaded = !mVocab.empty();
     MNN_PRINT("PiH3Diffusion: loaded %zu Qwen3 BPE tokens from tokenizer.txt\n", mVocab.size());
@@ -191,15 +196,21 @@ std::vector<int> PiH3Diffusion::tokenize(const std::string& text) const {
     std::vector<int> ids;
     auto encodeText = [&](const std::string& raw) {
         if (!mTokenizerLoaded) {
-            for (unsigned char c : raw) ids.push_back(static_cast<int>(c));
+            for (unsigned char c : raw)
+                ids.push_back(static_cast<int>(c));
             return;
         }
         std::string bpe;
         bpe.reserve(raw.size() * 2);
         for (unsigned char c : raw) {
-            if (c == ' ') { bpe.push_back(static_cast<char>(0xC4)); bpe.push_back(static_cast<char>(0xA0)); }
-            else if (c == '\n') { bpe.push_back(static_cast<char>(0xC4)); bpe.push_back(static_cast<char>(0x8A)); }
-            else bpe.push_back(static_cast<char>(c));
+            if (c == ' ') {
+                bpe.push_back(static_cast<char>(0xC4));
+                bpe.push_back(static_cast<char>(0xA0));
+            } else if (c == '\n') {
+                bpe.push_back(static_cast<char>(0xC4));
+                bpe.push_back(static_cast<char>(0x8A));
+            } else
+                bpe.push_back(static_cast<char>(c));
         }
         const size_t n = bpe.size();
         size_t pos = 0;
@@ -209,10 +220,19 @@ std::vector<int> PiH3Diffusion::tokenize(const std::string& text) const {
             size_t matchedLen = 0;
             for (size_t len = maxLen; len >= 1; --len) {
                 auto it = mVocab.find(bpe.substr(pos, len));
-                if (it != mVocab.end()) { matchedId = it->second; matchedLen = len; break; }
+                if (it != mVocab.end()) {
+                    matchedId = it->second;
+                    matchedLen = len;
+                    break;
+                }
             }
-            if (matchedId >= 0) { ids.push_back(matchedId); pos += matchedLen; }
-            else { ids.push_back(static_cast<unsigned char>(bpe[pos])); pos += 1; }
+            if (matchedId >= 0) {
+                ids.push_back(matchedId);
+                pos += matchedLen;
+            } else {
+                ids.push_back(static_cast<unsigned char>(bpe[pos]));
+                pos += 1;
+            }
         }
     };
 
@@ -288,7 +308,8 @@ bool PiH3Diffusion::runTextEncode(const std::string& prompt, std::vector<float>&
     if (fileExists(unifiedPath)) {
         MNN_PRINT("PiH3Diffusion: running unified tapped Qwen3-VL-4B + ClipProj v3.1 FP32 (%s, seq=%d)\n",
                   unifiedPath.c_str(), seqLenOut);
-        // Unnormalized layer-24 hidden states + sink_out (~16366) overflow OpenCL FP16; run in CPU FP32 (fast for L<=256)
+        // Unnormalized layer-24 hidden states + sink_out (~16366) overflow OpenCL FP16; run in CPU FP32 (fast for
+        // L<=256)
         ScheduleConfig cpuCfg;
         BackendConfig cpuBackendCfg;
         cpuCfg.type = MNN_FORWARD_CPU;
@@ -297,8 +318,7 @@ bool PiH3Diffusion::runTextEncode(const std::string& prompt, std::vector<float>&
         cpuBackendCfg.memory = BackendConfig::Memory_Low;
         cpuCfg.backendConfig = &cpuBackendCfg;
         std::shared_ptr<Executor::RuntimeManager> cpuRt(Executor::RuntimeManager::createRuntimeManager(cpuCfg));
-        std::unique_ptr<Module> encMod(
-            Module::load({"input_ids"}, {"text_embeds"}, unifiedPath.c_str(), cpuRt, &cfg));
+        std::unique_ptr<Module> encMod(Module::load({"input_ids"}, {"text_embeds"}, unifiedPath.c_str(), cpuRt, &cfg));
         if (!encMod) {
             MNN_ERROR("PiH3Diffusion: failed to load unified text encoder %s\n", unifiedPath.c_str());
             return false;
@@ -432,11 +452,14 @@ bool PiH3Diffusion::runVideoVaeEncode(const std::string& imagePath, int width, i
     img = cvtColor(img, COLOR_BGR2RGB);
     const uint8_t* ptr = img->readMap<uint8_t>();
     const int hw = height * width;
+    // Official MiniMax-H3 VAE expects ImageNet-normalized RGB over [0, 1]
+    static constexpr float kImgMean[3] = {0.485f, 0.456f, 0.406f};
+    static constexpr float kImgStd[3] = {0.229f, 0.224f, 0.225f};
     std::vector<float> chw(static_cast<size_t>(3) * hw);
     for (int i = 0; i < hw; ++i) {
-        chw[0 * hw + i] = ptr[i * 3 + 0] / 127.5f - 1.0f;
-        chw[1 * hw + i] = ptr[i * 3 + 1] / 127.5f - 1.0f;
-        chw[2 * hw + i] = ptr[i * 3 + 2] / 127.5f - 1.0f;
+        chw[0 * hw + i] = (ptr[i * 3 + 0] / 255.0f - kImgMean[0]) / kImgStd[0];
+        chw[1 * hw + i] = (ptr[i * 3 + 1] / 255.0f - kImgMean[1]) / kImgStd[1];
+        chw[2 * hw + i] = (ptr[i * 3 + 2] / 255.0f - kImgMean[2]) / kImgStd[2];
     }
 
     Module::Config cfg;
@@ -454,21 +477,65 @@ bool PiH3Diffusion::runVideoVaeEncode(const std::string& imagePath, int width, i
     if (outs.empty() || !outs[0].get())
         return false;
 
-    auto info = outs[0]->getInfo();
-    latentOut.resize(info->size);
-    std::memcpy(latentOut.data(), outs[0]->readMap<float>(), info->size * sizeof(float));
+    // Official AutoencoderKLMiniMaxH3 per-channel normalization (vae/config.json)
+    static constexpr float kLatentMean[24] = {
+        0.858090341091156f,   -0.9606591463088989f,  1.0661640167236328f,  -0.5090325474739075f,
+        -0.2727581858634949f, -1.3675414323806763f,  -0.2553254961967468f, -0.26907554268836975f,
+        -0.5376840829849243f, -0.0464097298681736f,  0.6657370328903198f,  0.19690127670764923f,
+        -0.5460608005523682f, -0.4035342037677765f,  -0.23683024942874908f, 0.25928452610969543f,
+        -0.30133944749832153f, 0.211341992020607f,   -1.1206848621368408f, 0.3581933379173279f,
+        -0.04225143790245056f, 0.2604829967021942f,  0.22864092886447906f, 0.7056031823158264f
+    };
+    static constexpr float kLatentStd[24] = {
+        1.2223774194717407f, 1.2767263650894165f, 1.6831774711608887f, 1.7549455165863037f,
+        1.5636216402053833f, 2.194143533706665f,  0.9653137922286987f, 1.0569885969161987f,
+        0.841948926448822f,  0.7729952931404114f, 1.8955937623977661f, 0.946841835975647f,
+        0.7996809482574463f, 0.44988900423049927f, 0.7197399735450745f, 0.6936293244361877f,
+        2.961095094680786f,  2.7694199085235595f, 3.0496184825897215f, 2.1088054180145265f,
+        3.276226282119751f,  3.1627357006073f,    2.2816812992095947f, 2.6127843856811525f
+    };
+
+    const float* raw = outs[0]->readMap<float>(); // [1, 24, 1, hLat, wLat]
+    const int hLat = height / 16;
+    const int wLat = width / 16;
+    const int hTok = hLat / kPatchH;
+    const int wTok = wLat / kPatchW;
+    const int patchDim = kVideoInChannels * kPatchH * kPatchW; // 96
+    latentOut.resize(static_cast<size_t>(hTok) * wTok * patchDim);
+
+    // Official patchify_video: [1, C, 1, hTok*2, wTok*2] -> einsum("nctrhpwq->nthwcrpq") -> [hTok*wTok, C*2*2]
+    for (int ht = 0; ht < hTok; ++ht) {
+        for (int wt = 0; wt < wTok; ++wt) {
+            float* dst = latentOut.data() + static_cast<size_t>(ht * wTok + wt) * patchDim;
+            for (int c = 0; c < kVideoInChannels; ++c) {
+                const float invStd = 1.0f / kLatentStd[c];
+                const float mean = kLatentMean[c];
+                for (int ph = 0; ph < kPatchH; ++ph) {
+                    const int y = ht * kPatchH + ph;
+                    for (int pw = 0; pw < kPatchW; ++pw) {
+                        const int x = wt * kPatchW + pw;
+                        const float v = raw[(static_cast<size_t>(c) * hLat + y) * wLat + x];
+                        dst[(c * kPatchH + ph) * kPatchW + pw] = (v - mean) * invStd;
+                    }
+                }
+            }
+        }
+    }
+
     outs.clear();
     vaeMod.reset();
     releaseLayerMemory();
     return true;
 }
 
-// Official MiniMaxH3RotaryPosEmbed + MiniMaxH3PrepareLayoutStep.build_packed_sequence:
-// packed order [TEXT, AUDIO, VIDEO], 96 rotary dims (3 * 16 * 2)
+// Official MiniMaxH3RotaryPosEmbed + PackedLayout:
+// packed order [TEXT | COND_VIDEO | AUDIO | VIDEO], 96 rotary dims (3 * 16 * 2)
 void PiH3Diffusion::computeMMRoPE(int tLat, int hTok, int wTok, int audioTokens, int textTokens,
+                                  const std::vector<int>& condFrameIndices,
                                   std::vector<float>& cosOut, std::vector<float>& sinOut) const {
+    const int condTokens = static_cast<int>(condFrameIndices.size()) * hTok * wTok;
     const int videoTokens = tLat * hTok * wTok;
-    const int totalTokens = textTokens + audioTokens + videoTokens;
+    const int totalTokens = textTokens + condTokens + audioTokens + videoTokens;
     const double theta = 10000.0;
 
     std::vector<double> invFreq(kRopeFreqDim);
@@ -529,6 +596,15 @@ void PiH3Diffusion::computeMMRoPE(int tLat, int hTok, int wTok, int audioTokens,
     // 1. Text tokens: (tx, 0, 0)
     for (int tx = 0; tx < textTokens; ++tx) {
         fillRow(idx++, static_cast<double>(tx), 0.0, 0.0);
+    }
+    // 1b. Keyframe condition tokens (fl2va / i2va): right after text, sharing target spatial grid
+    for (int fIdx : condFrameIndices) {
+        const double condT = static_cast<double>(textTokens) + kRopeFrameRescale * static_cast<double>(fIdx);
+        for (int h = 0; h < hTok; ++h) {
+            for (int w = 0; w < wTok; ++w) {
+                fillRow(idx++, condT, hGrid[h], wGrid[w]);
+            }
+        }
     }
     // 2. Audio tokens: channel-major, time = textTokens + a, height = 0, width = wGrid[0] / wGrid[-1]
     const int audioPerCh = std::max(1, audioTokens / 2);
@@ -597,9 +673,36 @@ bool PiH3Diffusion::runDitLayerStreaming(const PiH3Request& req, const std::vect
     const float durationSec = static_cast<float>(req.frames) / static_cast<float>(kFps);
     const int audioTokens =
         req.enableAudio ? std::max(1, static_cast<int>(durationSec * kAudioSampleRate / kAudioHopLength)) : 0;
-    const int totalTokens = textLen + audioTokens + videoTokens;
 
     const int videoPatchDim = kVideoInChannels * kPatchH * kPatchW; // 96
+    const size_t singleFramePatchElems = static_cast<size_t>(hTok) * wTok * videoPatchDim;
+
+    // Official FL2VA/I2VA keyframe conditioning: separate cond tokens packed right after text
+    std::vector<int> condFrameIndices;
+    std::vector<float> condVideoLatent;
+    auto appendCondFrame = [&](int frameIdx, const std::vector<float>& lat) {
+        if (lat.size() < singleFramePatchElems)
+            return;
+        condFrameIndices.push_back(frameIdx);
+        const size_t base = condVideoLatent.size();
+        condVideoLatent.resize(base + singleFramePatchElems);
+        // Official visual_cond_noise_aug = 0.999 with deterministic seed restart
+        std::mt19937 condRng(req.seed >= 0 ? static_cast<uint32_t>(req.seed) : 42u);
+        std::normal_distribution<float> condNorm(0.0f, 1.0f);
+        constexpr float kVisCondAug = 0.999f;
+        for (size_t i = 0; i < singleFramePatchElems; ++i) {
+            condVideoLatent[base + i] = kVisCondAug * lat[i] + (1.0f - kVisCondAug) * condNorm(condRng);
+        }
+    };
+    if (req.mode == PiH3Mode::I2VA || req.mode == PiH3Mode::FL2VA) {
+        appendCondFrame(0, firstFrameLatent);
+    }
+    if (req.mode == PiH3Mode::FL2VA && req.frames > 1) {
+        appendCondFrame(req.frames - 1, lastFrameLatent);
+    }
+    const int condTokens = static_cast<int>(condFrameIndices.size()) * hTok * wTok;
+    const int totalTokens = textLen + condTokens + audioTokens + videoTokens;
+
     std::vector<float> videoLatent(static_cast<size_t>(videoTokens) * videoPatchDim);
     std::vector<float> audioLatent(static_cast<size_t>(std::max(1, audioTokens)) * kAudioInChannels);
 
@@ -610,27 +713,17 @@ bool PiH3Diffusion::runDitLayerStreaming(const PiH3Request& req, const std::vect
     for (float& a : audioLatent)
         a = norm(rng);
 
-    const size_t singleFramePatchElems = static_cast<size_t>(hTok) * wTok * videoPatchDim;
-    if ((req.mode == PiH3Mode::I2VA || req.mode == PiH3Mode::FL2VA) &&
-        firstFrameLatent.size() >= singleFramePatchElems) {
-        std::memcpy(videoLatent.data(), firstFrameLatent.data(), singleFramePatchElems * sizeof(float));
-    }
-    if (req.mode == PiH3Mode::FL2VA && tLat > 1 && lastFrameLatent.size() >= singleFramePatchElems) {
-        std::memcpy(videoLatent.data() + static_cast<size_t>(tLat - 1) * singleFramePatchElems, lastFrameLatent.data(),
-                    singleFramePatchElems * sizeof(float));
-    }
-
     std::vector<float> ropeCos96, ropeSin96;
-    computeMMRoPE(tLat, hTok, wTok, audioTokens, textLen, ropeCos96, ropeSin96);
+    computeMMRoPE(tLat, hTok, wTok, audioTokens, textLen, condFrameIndices, ropeCos96, ropeSin96);
 
-    // Packed sequence order: [TEXT (tag=1), AUDIO (tag=2), VIDEO (tag=0)]
+    // Packed sequence order: [TEXT (tag=1), COND_VIDEO (tag=1 @ t=1.0), AUDIO (tag=2), VIDEO (tag=0)]
     std::vector<int> modalityIds(totalTokens, 0);
-    for (int i = 0; i < textLen; ++i)
+    for (int i = 0; i < textLen + condTokens; ++i)
         modalityIds[i] = 1;
     for (int i = 0; i < audioTokens; ++i)
-        modalityIds[textLen + i] = 2;
+        modalityIds[textLen + condTokens + i] = 2;
     for (int i = 0; i < videoTokens; ++i)
-        modalityIds[textLen + audioTokens + i] = 0;
+        modalityIds[textLen + condTokens + audioTokens + i] = 0;
 
     // Official pi-H3 1.5 schedule: max_raw_t=1.0, final_step_size_scale=0.5
     const int steps = (req.steps <= 2) ? 2 : 4;
@@ -683,7 +776,17 @@ bool PiH3Diffusion::runDitLayerStreaming(const PiH3Request& req, const std::vect
             if (!inMod)
                 return false;
 
-            auto vVid = _Const(videoLatent.data(), {1, videoTokens, videoPatchDim}, NCHW, halide_type_of<float>());
+            // Concatenate [COND_VIDEO, VIDEO] so dit_in_proj projects both via video_patch_proj
+            const int allVideoTokens = condTokens + videoTokens;
+            std::vector<float> allVideoLatent(static_cast<size_t>(allVideoTokens) * videoPatchDim);
+            if (condTokens > 0) {
+                std::memcpy(allVideoLatent.data(), condVideoLatent.data(),
+                            static_cast<size_t>(condTokens) * videoPatchDim * sizeof(float));
+            }
+            std::memcpy(allVideoLatent.data() + static_cast<size_t>(condTokens) * videoPatchDim, videoLatent.data(),
+                        static_cast<size_t>(videoTokens) * videoPatchDim * sizeof(float));
+
+            auto vVid = _Const(allVideoLatent.data(), {1, allVideoTokens, videoPatchDim}, NCHW, halide_type_of<float>());
             auto vAud = _Const(audioLatent.data(), {1, std::max(1, audioTokens), kAudioInChannels}, NCHW,
                                halide_type_of<float>());
             auto vTxt = _Const(textEmbeds.data(), {1, textLen, kTextDim}, NCHW, halide_type_of<float>());
@@ -691,18 +794,23 @@ bool PiH3Diffusion::runDitLayerStreaming(const PiH3Request& req, const std::vect
             if (outs.empty() || !outs[0].get())
                 return false;
             const float* rawOut = outs[0]->readMap<float>();
-            // dit_in_proj outputs [VIDEO, AUDIO, TEXT]; reorder to official [TEXT, AUDIO, VIDEO]
+            // dit_in_proj outputs [COND_VIDEO, VIDEO, AUDIO, TEXT]; reorder to official [TEXT, COND_VIDEO, AUDIO, VIDEO]
             const size_t rowBytes = kHiddenSize * sizeof(float);
-            const size_t vOff = 0;
-            const size_t aOff = static_cast<size_t>(videoTokens) * kHiddenSize;
-            const size_t tOff = static_cast<size_t>(videoTokens + std::max(1, audioTokens)) * kHiddenSize;
+            const size_t cOff = 0;
+            const size_t vOff = static_cast<size_t>(condTokens) * kHiddenSize;
+            const size_t aOff = static_cast<size_t>(allVideoTokens) * kHiddenSize;
+            const size_t tOff = static_cast<size_t>(allVideoTokens + std::max(1, audioTokens)) * kHiddenSize;
             std::memcpy(hidden.data(), rawOut + tOff, static_cast<size_t>(textLen) * rowBytes);
+            if (condTokens > 0) {
+                std::memcpy(hidden.data() + static_cast<size_t>(textLen) * kHiddenSize, rawOut + cOff,
+                            static_cast<size_t>(condTokens) * rowBytes);
+            }
             if (audioTokens > 0) {
-                std::memcpy(hidden.data() + static_cast<size_t>(textLen) * kHiddenSize, rawOut + aOff,
+                std::memcpy(hidden.data() + static_cast<size_t>(textLen + condTokens) * kHiddenSize, rawOut + aOff,
                             static_cast<size_t>(audioTokens) * rowBytes);
             }
-            std::memcpy(hidden.data() + static_cast<size_t>(textLen + audioTokens) * kHiddenSize, rawOut + vOff,
-                        static_cast<size_t>(videoTokens) * rowBytes);
+            std::memcpy(hidden.data() + static_cast<size_t>(textLen + condTokens + audioTokens) * kHiddenSize,
+                        rawOut + vOff, static_cast<size_t>(videoTokens) * rowBytes);
             outs.clear();
             inMod.reset();
             releaseLayerMemory();
@@ -716,16 +824,15 @@ bool PiH3Diffusion::runDitLayerStreaming(const PiH3Request& req, const std::vect
             if (!fileExists(refinerPath))
                 refinerPath = mModelPath + "/token_refiner.mnn";
             if (fileExists(refinerPath) && textLen > 0) {
-                std::unique_ptr<Module> refMod(Module::load({"text_embeds"}, {"refined_text"},
-                                                            refinerPath.c_str(), runtime_manager_, &cfg));
+                std::unique_ptr<Module> refMod(
+                    Module::load({"text_embeds"}, {"refined_text"}, refinerPath.c_str(), runtime_manager_, &cfg));
                 if (refMod) {
                     auto vTxt = _Const(hidden.data(), {1, textLen, kHiddenSize}, NCHW, halide_type_of<float>());
                     auto outs = refMod->onForward({vTxt});
                     if (!outs.empty() && outs[0].get()) {
                         const float* ptr = outs[0]->readMap<float>();
                         if (ptr) {
-                            std::memcpy(hidden.data(), ptr,
-                                        static_cast<size_t>(textLen) * kHiddenSize * sizeof(float));
+                            std::memcpy(hidden.data(), ptr, static_cast<size_t>(textLen) * kHiddenSize * sizeof(float));
                         }
                     }
                     outs.clear();
@@ -872,8 +979,8 @@ bool PiH3Diffusion::runDitLayerStreaming(const PiH3Request& req, const std::vect
             }
         }
 
-        const size_t videoRowStart = static_cast<size_t>(textLen + audioTokens);
-        const size_t audioRowStart = static_cast<size_t>(textLen);
+        const size_t audioRowStart = static_cast<size_t>(textLen + condTokens);
+        const size_t videoRowStart = static_cast<size_t>(textLen + condTokens + audioTokens);
 
         if (step == steps - 1) {
             finalVideoFeaturesOut.resize(static_cast<size_t>(videoTokens) * kHiddenSize);
@@ -915,14 +1022,6 @@ bool PiH3Diffusion::runDitLayerStreaming(const PiH3Request& req, const std::vect
                 }
             }
 
-            if ((req.mode == PiH3Mode::I2VA || req.mode == PiH3Mode::FL2VA) &&
-                firstFrameLatent.size() >= singleFramePatchElems) {
-                std::memcpy(videoLatent.data(), firstFrameLatent.data(), singleFramePatchElems * sizeof(float));
-            }
-            if (req.mode == PiH3Mode::FL2VA && tLat > 1 && lastFrameLatent.size() >= singleFramePatchElems) {
-                std::memcpy(videoLatent.data() + static_cast<size_t>(tLat - 1) * singleFramePatchElems,
-                            lastFrameLatent.data(), singleFramePatchElems * sizeof(float));
-            }
             outMod.reset();
             releaseLayerMemory();
         }
@@ -1027,8 +1126,8 @@ bool PiH3Diffusion::runPiH3(const PiH3Request& req, PiH3ProgressCallback progres
     std::vector<float> textEmbeds;
     int textLen = 0;
     std::string binPath = req.precomputedTextBinPath;
-    if (binPath.empty() && req.prompt.size() > 4 &&
-        req.prompt.compare(req.prompt.size() - 4, 4, ".bin") == 0 && fileExists(req.prompt)) {
+    if (binPath.empty() && req.prompt.size() > 4 && req.prompt.compare(req.prompt.size() - 4, 4, ".bin") == 0 &&
+        fileExists(req.prompt)) {
         binPath = req.prompt;
     }
     if (!binPath.empty() && fileExists(binPath)) {

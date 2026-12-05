@@ -132,8 +132,9 @@ private:
     bool runAudioVaeDecode(const std::vector<float>& audioLatent, int audioTokens,
                            const std::string& wavOutPath);
 
-    // Helper: 3D MM-RoPE for packed [video, audio, text] tokens
+    // Helper: 3D MM-RoPE for packed [TEXT | COND_VIDEO | AUDIO | VIDEO] tokens
     void computeMMRoPE(int tLat, int hTok, int wTok, int audioTokens, int textTokens,
+                       const std::vector<int>& condFrameIndices,
                        std::vector<float>& cosOut, std::vector<float>& sinOut) const;
 
     // Helper: Load pre-pruned AdaLN modulation table for (layerIdx, timestep)
