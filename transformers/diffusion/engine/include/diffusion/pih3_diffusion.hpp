@@ -85,6 +85,18 @@ public:
     void setTextEncoderDir(const std::string& dir) { mTextEncoderDir = dir; }
     void setNumLayers(int numLayers) { mNumLayers = numLayers; }
 
+    // Official MiniMax-H3 frame & latent alignment: F = 17*k + 5, T_lat = ((F - 5) / 17) * 5 + 2
+    static int alignFrameCount(int frames) {
+        if (frames <= 5)
+            return 5;
+        int rem = (frames - 5) % 17;
+        return (rem == 0) ? frames : (frames + (17 - rem));
+    }
+    static int videoLatentT(int frames) {
+        int f = alignFrameCount(frames);
+        return (f <= 5) ? 2 : (((f - 5) / 17) * 5 + 2);
+    }
+
     // Static model architecture constants (MiniMax-H3 FL2VA Pruned)
     static constexpr int kDefaultNumLayers = 50;
     static constexpr int kHiddenSize = 5376;
@@ -149,6 +161,8 @@ private:
     std::atomic<bool> mCancelled{false};
 
     std::unordered_map<std::string, int> mVocab;
+    std::unordered_map<std::string, int> mBpeRanks;
+    std::vector<std::pair<std::string, int>> mSpecialTokens;
     bool mTokenizerLoaded = false;
 };
 
