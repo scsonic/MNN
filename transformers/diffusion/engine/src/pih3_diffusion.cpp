@@ -642,21 +642,76 @@ bool PiH3Diffusion::runVideoVaeEncode(const std::string& imagePath, int width, i
                                       std::vector<float>& latentOut) {
     AUTOTIME;
     auto img = imread(imagePath);
-    if (!img.get())
+    if (!img.get() || !img->getInfo())
         return false;
-    img = resize(img, {width, height});
-    img = cvtColor(img, COLOR_BGR2RGB);
-    const uint8_t* ptr = img->readMap<uint8_t>();
+    auto info = img->getInfo();
+    const int srcH = (info->dim.size() >= 2) ? info->dim[0] : 0;
+    const int srcW = (info->dim.size() >= 2) ? info->dim[1] : 0;
+    const int srcC = (info->dim.size() >= 3) ? info->dim[2] : 3;
+    const uint8_t* srcPtr = img->readMap<uint8_t>();
+    if (!srcPtr || srcH <= 0 || srcW <= 0)
+        return false;
+
+    // Pure CPU bilinear resize + BGR->RGB conversion (avoids MNN OpenCV OpenCL same-size resize/cvtColor returning zeros)
     const int hw = height * width;
-    // Official MiniMax-H3 VAE expects ImageNet-normalized RGB over [0, 1]
     static constexpr float kImgMean[3] = {0.485f, 0.456f, 0.406f};
     static constexpr float kImgStd[3] = {0.229f, 0.224f, 0.225f};
     std::vector<float> chw(static_cast<size_t>(3) * hw);
-    for (int i = 0; i < hw; ++i) {
-        chw[0 * hw + i] = (ptr[i * 3 + 0] / 255.0f - kImgMean[0]) / kImgStd[0];
-        chw[1 * hw + i] = (ptr[i * 3 + 1] / 255.0f - kImgMean[1]) / kImgStd[1];
-        chw[2 * hw + i] = (ptr[i * 3 + 2] / 255.0f - kImgMean[2]) / kImgStd[2];
+    double pixSum = 0.0;
+    auto sampleBgr = [&](int sy, int sx, int ch) -> float {
+        sy = std::max(0, std::min(srcH - 1, sy));
+        sx = std::max(0, std::min(srcW - 1, sx));
+        const uint8_t* p = srcPtr + (static_cast<size_t>(sy) * srcW + sx) * srcC;
+        if (srcC == 1)
+            return static_cast<float>(p[0]);
+        return static_cast<float>(p[ch]);
+    };
+    const float scaleY = static_cast<float>(srcH) / static_cast<float>(height);
+    const float scaleX = static_cast<float>(srcW) / static_cast<float>(width);
+    for (int y = 0; y < height; ++y) {
+        const float fy = (y + 0.5f) * scaleY - 0.5f;
+        const int y0 = static_cast<int>(std::floor(fy));
+        const int y1 = y0 + 1;
+        const float wy = fy - y0;
+        for (int x = 0; x < width; ++x) {
+            const float fx = (x + 0.5f) * scaleX - 0.5f;
+            const int x0 = static_cast<int>(std::floor(fx));
+            const int x1 = x0 + 1;
+            const float wx = fx - x0;
+            float rgb[3];
+            if (srcW == width && srcH == height) {
+                const uint8_t* p = srcPtr + (static_cast<size_t>(y) * srcW + x) * srcC;
+                if (srcC == 1) {
+                    rgb[0] = rgb[1] = rgb[2] = static_cast<float>(p[0]);
+                } else {
+                    // MNN::CV::imread returns BGR (or BGRA)
+                    rgb[0] = static_cast<float>(p[2]);
+                    rgb[1] = static_cast<float>(p[1]);
+                    rgb[2] = static_cast<float>(p[0]);
+                }
+            } else {
+                // BGR -> RGB with bilinear interpolation
+                const int bgrIdx[3] = {2, 1, 0};
+                for (int c = 0; c < 3; ++c) {
+                    const int bc = bgrIdx[c];
+                    const float v00 = sampleBgr(y0, x0, bc);
+                    const float v01 = sampleBgr(y0, x1, bc);
+                    const float v10 = sampleBgr(y1, x0, bc);
+                    const float v11 = sampleBgr(y1, x1, bc);
+                    const float top = v00 + (v01 - v00) * wx;
+                    const float bot = v10 + (v11 - v10) * wx;
+                    rgb[c] = top + (bot - top) * wy;
+                }
+            }
+            const int i = y * width + x;
+            pixSum += (rgb[0] + rgb[1] + rgb[2]) / 3.0;
+            chw[0 * hw + i] = (rgb[0] / 255.0f - kImgMean[0]) / kImgStd[0];
+            chw[1 * hw + i] = (rgb[1] / 255.0f - kImgMean[1]) / kImgStd[1];
+            chw[2 * hw + i] = (rgb[2] / 255.0f - kImgMean[2]) / kImgStd[2];
+        }
     }
+    MNN_PRINT("PiH3Diffusion: runVideoVaeEncode loaded %s (%dx%dx%d -> %dx%d, mean=%.1f)\n", imagePath.c_str(), srcW,
+              srcH, srcC, width, height, pixSum / std::max(1, hw));
 
     Module::Config cfg;
     cfg.shapeMutable = true;
@@ -708,6 +763,9 @@ bool PiH3Diffusion::runVideoVaeEncode(const std::string& imagePath, int width, i
     latentOut.resize(static_cast<size_t>(hTok) * wTok * patchDim);
 
     // Official patchify_video: [1, C, 1, hTok*2, wTok*2] -> einsum("nctrhpwq->nthwcrpq") -> [hTok*wTok, C*2*2]
+    float latMin = 1e9f, latMax = -1e9f;
+    double latSum = 0.0, latSq = 0.0;
+    int nanCnt = 0;
     for (int ht = 0; ht < hTok; ++ht) {
         for (int wt = 0; wt < wTok; ++wt) {
             float* dst = latentOut.data() + static_cast<size_t>(ht * wTok + wt) * patchDim;
@@ -719,12 +777,26 @@ bool PiH3Diffusion::runVideoVaeEncode(const std::string& imagePath, int width, i
                     for (int pw = 0; pw < kPatchW; ++pw) {
                         const int x = wt * kPatchW + pw;
                         const float v = raw[(static_cast<size_t>(c) * hLat + y) * wLat + x];
-                        dst[(c * kPatchH + ph) * kPatchW + pw] = (v - mean) * invStd;
+                        const float nv = (v - mean) * invStd;
+                        dst[(c * kPatchH + ph) * kPatchW + pw] = nv;
+                        if (std::isnan(nv) || std::isinf(nv)) {
+                            ++nanCnt;
+                        } else {
+                            if (nv < latMin) latMin = nv;
+                            if (nv > latMax) latMax = nv;
+                            latSum += nv;
+                            latSq += static_cast<double>(nv) * nv;
+                        }
                     }
                 }
             }
         }
     }
+    const double nValid = std::max(1.0, static_cast<double>(latentOut.size() - nanCnt));
+    const double latMean = latSum / nValid;
+    const double latStd = std::sqrt(std::max(0.0, latSq / nValid - latMean * latMean));
+    MNN_PRINT("PiH3Diffusion: runVideoVaeEncode(%dx%d -> %d tok) min=%.3f max=%.3f mean=%.4f std=%.4f nan=%d\n",
+              width, height, hTok * wTok, latMin, latMax, latMean, latStd, nanCnt);
 
     outs.clear();
     vaeMod.reset();
