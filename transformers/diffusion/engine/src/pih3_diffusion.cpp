@@ -664,7 +664,18 @@ bool PiH3Diffusion::runVideoVaeEncode(const std::string& imagePath, int width, i
     std::string vaePath = mModelPath + "/video_vae_encoder_" + mQuantTag + ".mnn";
     if (!fileExists(vaePath))
         vaePath = mModelPath + "/video_vae_encoder.mnn";
-    std::unique_ptr<Module> vaeMod(Module::load({"image"}, {"latent"}, vaePath.c_str(), runtime_manager_, &cfg));
+    // Always run single-frame Video VAE Encoder on CPU FP32: MNN OpenCL has reflect-padding issues on Adreno
+    // that produce zeroed/corrupted keyframe latents (black frame 0), while CPU FP32 runs in ~3s and is bit-exact.
+    ScheduleConfig vaeCpuCfg;
+    BackendConfig vaeCpuBc;
+    vaeCpuCfg.type = MNN_FORWARD_CPU;
+    vaeCpuCfg.numThread = 6;
+    vaeCpuBc.precision = BackendConfig::Precision_High;
+    vaeCpuBc.memory = BackendConfig::Memory_Low;
+    vaeCpuBc.power = BackendConfig::Power_High;
+    vaeCpuCfg.backendConfig = &vaeCpuBc;
+    std::shared_ptr<Executor::RuntimeManager> vaeCpuRt(Executor::RuntimeManager::createRuntimeManager(vaeCpuCfg));
+    std::unique_ptr<Module> vaeMod(Module::load({"image"}, {"latent"}, vaePath.c_str(), vaeCpuRt, &cfg));
     if (!vaeMod)
         return false;
 
